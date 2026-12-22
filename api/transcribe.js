@@ -32,6 +32,30 @@ function sameOrigin(req) {
   try { return new URL(src).host === host; } catch (e) { return false; }
 }
 
+// The provider fetches a pasted URL itself and does not follow redirects.
+// Many hosts (archive.org, podcast CDNs, share links) answer with a 302, so we
+// resolve the hop first and hand over the final media URL. Best effort: when the
+// host blocks probing we pass the original URL through unchanged.
+async function resolveUrl(url) {
+  const probe = async (method, headers) => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetch(url, { method, redirect: 'follow', signal: ctl.signal, headers: headers || {} });
+      const finalUrl = r.url || url;
+      const type = String(r.headers.get('content-type') || '');
+      const ok = r.status >= 200 && r.status < 400;
+      if (r.body && r.body.cancel) { try { await r.body.cancel(); } catch (e) { /* ignore */ } }
+      return ok ? { url: finalUrl, type } : null;
+    } catch (e) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  return (await probe('HEAD')) || (await probe('GET', { Range: 'bytes=0-2047' }));
+}
+
 async function callGroq(key, form) {
   const r = await fetch(GROQ_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: form });
   const text = await r.text();
@@ -74,7 +98,11 @@ export default async function handler(req, res) {
       try { body = JSON.parse(raw.toString('utf8') || '{}'); } catch (e) { return json(res, 400, { error: 'bad_json' }); }
       const url = String(body.url || '');
       if (!/^https?:\/\/\S+$/i.test(url)) return json(res, 400, { error: 'bad_url' });
-      form.append('url', url);
+      const probed = await resolveUrl(url);
+      if (probed && /^text\/html/i.test(probed.type)) {
+        return json(res, 400, { error: 'not_media', detail: 'that link opens a web page, not a media file' });
+      }
+      form.append('url', probed && probed.url ? probed.url : url);
     } else {
       const raw = await readBody(req, MAX_BYTES);
       if (!raw.length) return json(res, 400, { error: 'empty_body' });

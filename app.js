@@ -180,6 +180,7 @@ function renderLibrary() {
       ? `<img src="${v.thumb}" alt="" loading="lazy">`
       : `<div class="ph">AK</div>`;
     return `<article class="card" data-id="${v.id}">
+      <button class="card-del" data-del="${v.id}" type="button" aria-label="امسح الفيديو" title="امسح">×</button>
       <div class="thumb">${thumb}${badge}${v.duration ? `<span class="dur">${fmtClock(v.duration)}</span>` : ''}</div>
       <div class="card-body">
         <h3 class="card-title">${esc(v.title || 'بدون اسم')}</h3>
@@ -193,6 +194,11 @@ function renderLibrary() {
 
   $$('.card', grid).forEach(el => el.addEventListener('click', () => openVideo(el.dataset.id)));
   $$('.retry', grid).forEach(b => b.addEventListener('click', ev => { ev.stopPropagation(); retryTranscription(b.dataset.retry); }));
+  $$('[data-del]', grid).forEach(b => b.addEventListener('click', async ev => {
+    ev.stopPropagation();
+    const rec = videos.find(v => v.id === b.dataset.del);
+    if (rec) await deleteRecord(rec);
+  }));
   $$('[data-sync]', grid).forEach(b => b.addEventListener('click', async ev => {
     ev.stopPropagation();
     const rec = videos.find(v => v.id === b.dataset.sync);
@@ -576,6 +582,26 @@ async function addFromUrl(url, title) {
     await loadLibrary();
     if (d.state !== 'synced') toast('متحفظش في الدرايف — دوس «ارفع للدرايف» على الفيديو', true);
   }
+}
+
+/* Removing a video means removing it everywhere: the Drive copy is the
+   library of record, so a card that vanished locally but stayed in Drive would
+   come straight back on the next sync. */
+async function deleteRecord(rec) {
+  if (!window.confirm('تمسح «' + (rec.title || 'الفيديو') + '» من المكتبة ومن الدرايف؟')) return;
+  showProgress('بمسح…', 'بنشيل الفيديو والنص من الدرايف');
+  const bridge = (rec.drive && rec.drive.bridge) || 0;
+  const ids = [(rec.drive && rec.drive.videoId), (rec.drive && rec.drive.transcriptId)].filter(Boolean);
+  let failed = 0;
+  for (const fileId of ids) {
+    try { await driveApi({ action: 'remove', bridge, fileId }); }
+    catch (e) { failed++; }
+  }
+  await idbDel('videos', rec.id).catch(() => {});
+  await idbDel('blobs', rec.id).catch(() => {});
+  hideProgress();
+  await loadLibrary();
+  toast(failed ? 'اتمسح من المكتبة، بس ملف لسه في الدرايف' : 'اتمسح من المكتبة والدرايف', failed > 0);
 }
 
 /* Anything that has a transcript but no Drive copy gets pushed up in the

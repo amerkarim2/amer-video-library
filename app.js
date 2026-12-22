@@ -100,7 +100,7 @@ function snippetFor(v, q) {
       const t = s.text;
       const from = clamp(i - 45, 0, Math.max(0, t.length - 120));
       const piece = (from > 0 ? '…' : '') + t.slice(from, from + 130) + (from + 130 < t.length ? '…' : '');
-      return markText(piece, q);
+      return '<b class="st">' + fmtClock(s.start) + '</b> ' + markText(piece, q);
     }
   }
   return '';
@@ -134,13 +134,26 @@ function renderLibrary() {
       <div class="thumb">${thumb}${badge}${v.duration ? `<span class="dur">${fmtClock(v.duration)}</span>` : ''}</div>
       <div class="card-body">
         <h3 class="card-title">${esc(v.title || 'بدون اسم')}</h3>
-        <div class="card-meta"><span>${fmtDate(v.addedAt)}</span><span>·</span><span>${fmtDur(v.duration)}</span>${v.segments && v.segments.length ? `<span>·</span><span>${v.segments.length} مقطع</span>` : ''}</div>
+        <div class="card-meta"><span>${fmtDate(v.addedAt)}</span><span>·</span><span>${fmtDur(v.duration)}</span>${v.segments && v.segments.length ? `<span>·</span><span>${v.segments.length} مقطع</span>` : ''}${v.drive && v.drive.transcriptId ? `<span>·</span><span class="drv">${esc(v.drive.label || 'في الدرايف')}</span>` : ''}</div>
         ${snip ? `<div class="snip">${snip}</div>` : ''}
+        ${(v.status === 'error' || (v.status === 'ready' && !(v.segments || []).length)) ? `<button class="chip retry" data-retry="${v.id}" type="button">جرّب التفريغ تاني</button>` : ''}
+        ${(v.status === 'ready' && (!v.drive || !v.drive.transcriptId)) ? `<button class="chip retry" data-sync="${v.id}" type="button">ارفع للدرايف</button>` : ''}
       </div>
     </article>`;
   }).join('');
 
   $$('.card', grid).forEach(el => el.addEventListener('click', () => openVideo(el.dataset.id)));
+  $$('.retry', grid).forEach(b => b.addEventListener('click', ev => { ev.stopPropagation(); retryTranscription(b.dataset.retry); }));
+  $$('[data-sync]', grid).forEach(b => b.addEventListener('click', async ev => {
+    ev.stopPropagation();
+    const rec = videos.find(v => v.id === b.dataset.sync);
+    if (!rec) return;
+    showProgress('برفع على الدرايف…', 'الفيديو والنص بيتحفظوا في حسابك'); setProgress(50);
+    const blob = await idbGet('blobs', rec.id).catch(() => null);
+    const d = await syncRecord(rec, blob);
+    hideProgress(); await loadLibrary();
+    toast(d.state === 'synced' ? 'اتحفظ في الدرايف' : 'الدرايف: ' + (d.error || 'حصل خطأ'), d.state !== 'synced');
+  }));
   if (q && !list.length) {
     grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><p>مفيش نتايج لـ «${esc(q)}»</p><span>جرّب كلمة تانية.</span></div>`;
   }
@@ -282,6 +295,164 @@ async function transcribeUrlRecord(rec) {
   return (data.segments || []).map(s => ({ start: +s.start.toFixed(2), end: +s.end.toFixed(2), text: (s.text || '').trim() })).filter(s => s.text);
 }
 
+/* ---------- errors + retry ---------- */
+function humanError(e) {
+  const m = String((e && e.message) || e || '');
+  if (/cancelled/.test(m)) return 'اتلغى التفريغ';
+  if (/429|rate|limit/i.test(m)) return 'الخدمة مشغولة دلوقتي (حد الاستخدام) — جرّب بعد شوية';
+  if (/413|chunk_too_large/i.test(m)) return 'الملف كبير على الجزء الواحد';
+  if (/missing_api_key/i.test(m)) return 'خدمة التفريغ مش متظبطة على السيرفر';
+  if (/quota|storageQuota|insufficientStorage|402/i.test(m)) return 'مساحة الدرايف خلصت — محتاج درايف تاني';
+  if (/retrieve media|download|4\d\d/i.test(m)) return 'اللينك مش ملف مباشر — نزّل الفيديو وارفعه من الجهاز';
+  if (/fetch|network|Failed/i.test(m)) return 'مشكلة اتصال — جرّب تاني';
+  return m.slice(0, 140) || 'حصل خطأ';
+}
+
+async function retryTranscription(id) {
+  const rec = videos.find(v => v.id === id);
+  if (!rec) return;
+  cancelFlag = false;
+  rec.status = 'working'; await idbPut('videos', rec); await loadLibrary();
+  try {
+    if (rec.source === 'url') {
+      const segs = await transcribeUrlRecord(rec);
+      rec.segments = segs; rec.status = segs.length ? 'ready' : 'error';
+    } else {
+      const blob = await idbGet('blobs', rec.id).catch(() => null);
+      if (!blob) { rec.status = 'error'; await idbPut('videos', rec); await loadLibrary(); toast('الملف الأصلي مش محفوظ على الجهاز — ارفعه تاني', true); hideProgress(); return; }
+      const segs = await transcribeFileRecord(rec, blob);
+      rec.segments = segs; rec.status = segs.length ? 'ready' : 'error';
+    }
+  } catch (e) {
+    rec.status = 'error';
+    toast(humanError(e), true);
+  }
+  hideProgress();
+  await idbPut('videos', rec);
+  await loadLibrary();
+  if (rec.status === 'ready') toast('النص جاهز: ' + rec.segments.length + ' مقطع');
+}
+
+/* ---------- google drive ---------- */
+async function driveApi(body) {
+  const r = await fetch('/api/drive', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) throw new Error(j.detail || j.error || ('HTTP ' + r.status));
+  return j;
+}
+
+async function driveQuotas() {
+  try { return await driveApi({ action: 'quota' }); } catch (e) { return { bridges: [] }; }
+}
+
+async function pickBridge(sizeBytes) {
+  const q = await driveQuotas();
+  const list = (q.bridges || []).filter(b => b.ok !== false);
+  if (!list.length) return 0;
+  const need = Math.max(0, Number(sizeBytes) || 0);
+  for (const b of list) {
+    if (!b.limit) return b.index;
+    if ((b.limit - b.usage) > need * 1.1 + 50e6) return b.index;
+  }
+  return list[list.length - 1].index;
+}
+
+async function driveSaveTranscript(rec, bridge) {
+  const payload = {
+    videoId: rec.id, title: rec.title, addedAt: rec.addedAt, duration: rec.duration || 0,
+    language: rec.language || '', source: rec.source || 'file', segments: rec.segments || []
+  };
+  const j = await driveApi({
+    action: 'saveJson', bridge: bridge, name: rec.id + '.json', json: JSON.stringify(payload),
+    meta: { kind: 'transcript', videoId: rec.id, title: rec.title, addedAt: rec.addedAt, duration: rec.duration || 0 }
+  });
+  rec.drive = Object.assign({}, rec.drive, { transcriptId: j.id, bridge: bridge });
+  return j.id;
+}
+
+async function driveUploadVideo(rec, blob, bridge) {
+  const ext = (blob.type && blob.type.indexOf('mp4') >= 0) ? '.mp4' : (blob.type && blob.type.indexOf('webm') >= 0) ? '.webm' : '';
+  const safe = String(rec.title || 'video').replace(/[\\/:*?"<>|]+/g, '-').slice(0, 80);
+  const j = await driveApi({ action: 'begin', bridge: bridge, name: rec.id + '--' + safe + ext, mime: blob.type || 'video/mp4' });
+  if (!j.session) throw new Error(j.detail || 'no upload session');
+  const put = await fetch(j.session, { method: 'PUT', headers: { 'Content-Type': blob.type || 'video/mp4' }, body: blob });
+  if (!put.ok) throw new Error('drive upload failed: HTTP ' + put.status);
+  const info = await put.json().catch(() => ({}));
+  const fileId = info.id;
+  if (fileId) {
+    await driveApi({ action: 'finish', bridge: bridge, fileId: fileId, meta: { kind: 'video', videoId: rec.id, title: rec.title, addedAt: rec.addedAt, duration: rec.duration || 0 } });
+  }
+  rec.drive = Object.assign({}, rec.drive, { videoId: fileId || null, bridge: bridge });
+  return fileId;
+}
+
+async function syncRecord(rec, blob) {
+  rec.drive = rec.drive || {};
+  const start = await pickBridge(blob ? blob.size : 0);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const bridge = start + attempt;
+    try {
+      if (!rec.drive.transcriptId && rec.segments && rec.segments.length) await driveSaveTranscript(rec, bridge);
+      if (!rec.drive.videoId && blob) await driveUploadVideo(rec, blob, bridge);
+      rec.drive.state = 'synced';
+      delete rec.drive.error;
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      const msg = String((e && e.message) || e);
+      if (!/quota|storage|403|402/i.test(msg)) break;
+      rec.drive.transcriptId = null;
+      rec.drive.videoId = null;
+    }
+  }
+  if (lastErr) {
+    rec.drive.state = 'failed';
+    rec.drive.error = String((lastErr && lastErr.message) || lastErr).slice(0, 140);
+  }
+  await idbPut('videos', rec);
+  return rec.drive;
+}
+
+async function loadFromDrive() {
+  let list;
+  try { list = await driveApi({ action: 'list' }); }
+  catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+  const items = (list.items || []);
+  const transcripts = items.filter(it => (it.meta && it.meta.kind === 'transcript') || /\.json$/i.test(it.name || ''));
+  const videoFiles = items.filter(it => (it.meta && it.meta.kind === 'video') || (!/\.json$/i.test(it.name || '')));
+  const local = await idbAll('videos').catch(() => []);
+  const byId = new Map(local.map(r => [r.id, r]));
+  let changed = 0;
+  for (const t of transcripts) {
+    const vid = (t.meta && t.meta.videoId) || String(t.name || '').replace(/\.json$/i, '');
+    if (!vid) continue;
+    const rec = byId.get(vid);
+    if (rec && rec.drive && rec.drive.transcriptUpdated === t.updated) continue;
+    let content = '';
+    try { const g = await driveApi({ action: 'get', bridge: t.bridge || 0, id: t.id }); content = g.content || ''; }
+    catch (e) { continue; }
+    let data = null;
+    try { data = JSON.parse(content); } catch (e) { continue; }
+    const out = rec || { id: vid, addedAt: data.addedAt || Date.now(), title: data.title || 'فيديو', segments: [], status: 'ready', thumb: null };
+    out.title = data.title || out.title;
+    out.segments = data.segments || out.segments || [];
+    out.duration = data.duration || out.duration || 0;
+    out.language = data.language || out.language || '';
+    out.addedAt = data.addedAt || out.addedAt;
+    if (out.segments.length) out.status = 'ready';
+    out.drive = Object.assign({}, out.drive, { transcriptId: t.id, transcriptUpdated: t.updated, bridge: t.bridge || 0, label: t.bridgeLabel || '' });
+    const vf = videoFiles.find(v => (v.meta && v.meta.videoId === vid) || String(v.name || '').indexOf(vid + '--') === 0);
+    if (vf) out.drive.videoId = vf.id;
+    await idbPut('videos', out);
+    byId.set(vid, out);
+    changed++;
+  }
+  if (changed) await loadLibrary();
+  return { ok: true, changed: changed, total: items.length };
+}
+
 /* ---------- add videos ---------- */
 async function addFile(file) {
   const id = 'v' + Date.now() + Math.random().toString(36).slice(2, 7);
@@ -305,13 +476,22 @@ async function addFile(file) {
     rec.segments = segs; rec.status = segs.length ? 'ready' : 'error';
   } catch (e) {
     rec.status = 'error';
-    if (String(e.message) === 'cancelled') toast('اتلغى التفريغ');
-    else toast('التفريغ وقف: ' + e.message, true);
+    toast(String(e.message) === 'cancelled' ? 'اتلغى التفريغ' : 'التفريغ وقف: ' + humanError(e), true);
   }
   hideProgress();
   await idbPut('videos', rec);
   await loadLibrary();
   if (rec.status === 'ready') toast('النص جاهز: ' + rec.segments.length + ' مقطع');
+  if (rec.status === 'ready') {
+    showProgress('برفع على الدرايف…', 'الفيديو والنص بيتحفظوا في حسابك');
+    setProgress(50);
+    const blob = await idbGet('blobs', rec.id).catch(() => null);
+    const d = await syncRecord(rec, blob || file);
+    hideProgress();
+    await loadLibrary();
+    if (d.state === 'synced') toast('اتحفظ في الدرايف');
+    else toast('الدرايف: ' + (d.error || 'محتاج محاولة تانية'), true);
+  }
 }
 
 async function addFromUrl(url, title) {
@@ -328,12 +508,16 @@ async function addFromUrl(url, title) {
     rec.segments = segs; rec.status = segs.length ? 'ready' : 'error';
   } catch (e) {
     rec.status = 'error';
-    toast('التفريغ وقف: ' + e.message, true);
+    toast('التفريغ وقف: ' + humanError(e), true);
   }
   hideProgress();
   await idbPut('videos', rec);
   await loadLibrary();
   if (rec.status === 'ready') toast('النص جاهز: ' + rec.segments.length + ' مقطع');
+  if (rec.status === 'ready') {
+    const d = await syncRecord(rec, null);
+    if (d.state !== 'synced') toast('الدرايف: ' + (d.error || 'محتاج محاولة تانية'), true);
+  }
 }
 
 /* ---------- player ---------- */
@@ -360,6 +544,10 @@ async function openVideo(id) {
   } else {
     const blob = await idbGet('blobs', v.id).catch(() => null);
     if (blob) { currentURL = URL.createObjectURL(blob); player.src = currentURL; }
+    else if (v.drive && v.drive.videoId) {
+      $('#stageFallback').innerHTML = '<iframe src="https://drive.google.com/file/d/' + v.drive.videoId + '/preview" allow="autoplay" style="width:100%;height:100%;border:0"></iframe>';
+      $('#stageFallback').classList.remove('hidden');
+    }
     else { $('#stageFallback').classList.remove('hidden'); }
   }
 
@@ -512,6 +700,7 @@ function init() {
   });
 
   loadLibrary();
+  loadFromDrive().then(r => { if (r && r.ok && r.changed) toast('اتزامن ' + r.changed + ' من الدرايف'); });
 }
 
 function goLibrary() {

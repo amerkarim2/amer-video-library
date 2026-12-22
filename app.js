@@ -571,9 +571,34 @@ async function addFromUrl(url, title) {
   await loadLibrary();
   if (rec.status === 'ready') toast('النص جاهز: ' + rec.segments.length + ' مقطع');
   if (rec.status === 'ready') {
-    const d = await syncRecord(rec, null);
-    if (d.state !== 'synced') toast('الدرايف: ' + (d.error || 'محتاج محاولة تانية'), true);
+    let d = await syncRecord(rec, null);
+    if (d.state !== 'synced') { await sleep(4000); d = await syncRecord(rec, null); }
+    await loadLibrary();
+    if (d.state !== 'synced') toast('متحفظش في الدرايف — دوس «ارفع للدرايف» على الفيديو', true);
   }
+}
+
+/* Anything that has a transcript but no Drive copy gets pushed up in the
+   background, so the Drive copy really is the library of record. */
+let sweepRunning = false;
+async function syncMissing(limit) {
+  if (sweepRunning) return;
+  const todo = videos
+    .filter(v => v.status === 'ready' && (v.segments || []).length && (!v.drive || !v.drive.transcriptId))
+    .slice(0, limit || 3);
+  if (!todo.length) return;
+  sweepRunning = true;
+  let ok = 0, bad = 0;
+  for (const rec of todo) {
+    try {
+      const blob = await idbGet('blobs', rec.id).catch(() => null);
+      const d = await syncRecord(rec, blob);
+      if (d.state === 'synced') ok++; else bad++;
+    } catch (e) { bad++; }
+  }
+  sweepRunning = false;
+  if (ok) { await loadLibrary(); toast('اتحفظ ' + ok + ' في الدرايف'); }
+  if (bad) toast('فيه ' + bad + ' لسه مش في الدرايف', true);
 }
 
 /* ---------- player ---------- */
@@ -757,7 +782,10 @@ function init() {
   });
 
   loadLibrary();
-  loadFromDrive().then(r => { if (r && r.ok && r.changed) toast('اتزامن ' + r.changed + ' من الدرايف'); });
+  loadFromDrive().then(r => {
+    if (r && r.ok && r.changed) toast('اتزامن ' + r.changed + ' من الدرايف');
+    syncMissing(3).catch(() => {});
+  });
 }
 
 function goLibrary() {

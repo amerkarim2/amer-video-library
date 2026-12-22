@@ -410,6 +410,12 @@ async function syncRecord(rec, blob) {
   if (lastErr) {
     rec.drive.state = 'failed';
     rec.drive.error = String((lastErr && lastErr.message) || lastErr).slice(0, 140);
+  } else {
+    try {
+      const b = await driveApi({ action: 'bridges' });
+      const found = (b.bridges || []).find(x => x.index === (rec.drive.bridge || 0));
+      if (found) rec.drive.label = found.label;
+    } catch (e) { /* label is cosmetic */ }
   }
   await idbPut('videos', rec);
   return rec.drive;
@@ -532,7 +538,8 @@ async function openVideo(id) {
   $('#playerTitle').textContent = v.title || 'بدون اسم';
   $('#playerMeta').innerHTML = `<span>${fmtDate(v.addedAt)}</span><span>·</span><span>${fmtClock(v.duration)}</span>` +
     (v.segments && v.segments.length ? `<span>·</span><span>${v.segments.length} مقطع</span>` : '') +
-    (v.language ? `<span>·</span><span>${esc(v.language)}</span>` : '');
+    (v.language ? `<span>·</span><span>${esc(v.language)}</span>` : '') +
+    (v.drive && v.drive.transcriptId ? `<span>·</span><span class="drv">${esc(v.drive.label || 'في الدرايف')}</span>` : '');
 
   const player = $('#player');
   if (currentURL) { URL.revokeObjectURL(currentURL); currentURL = null; }

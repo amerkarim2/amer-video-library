@@ -465,9 +465,27 @@ async function syncRecord(rec, blob) {
     }
   }
   if (lastErr) {
-    rec.drive.state = 'failed';
-    rec.drive.error = String((lastErr && lastErr.message) || lastErr).slice(0, 140);
-  } else {
+    // A request can fail while the file it was writing landed anyway. Ask the
+    // Drive what it actually holds before telling him the save failed.
+    try {
+      const l = await driveApi({ action: 'list', bridge: rec.drive.bridge || 0 });
+      const items = l.items || [];
+      const t = items.find(x => x.meta && x.meta.kind === 'transcript' && x.meta.videoId === rec.id);
+      const vf = items.find(x => String(x.name || '').indexOf(rec.id + '--') === 0);
+      if (t) rec.drive.transcriptId = t.id;
+      if (vf) rec.drive.videoId = vf.id;
+      if (t && (!blob || vf)) {
+        rec.drive.state = 'synced';
+        delete rec.drive.error;
+        lastErr = null;
+      }
+    } catch (e) { /* keep the failure */ }
+    if (lastErr) {
+      rec.drive.state = 'failed';
+      rec.drive.error = String((lastErr && lastErr.message) || lastErr).slice(0, 140);
+    }
+  }
+  if (!lastErr) {
     try {
       const b = await driveApi({ action: 'bridges' });
       const found = (b.bridges || []).find(x => x.index === (rec.drive.bridge || 0));

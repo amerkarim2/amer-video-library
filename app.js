@@ -91,14 +91,56 @@ async function loadLibrary() {
   renderLibrary();
 }
 
+/* ---------- Arabic-aware matching ---------- */
+/* Spoken Egyptian Arabic comes back spelled in several ways: أ/إ/آ vs ا,
+   ى vs ي, ة vs ه, plus optional tashkeel and tatweel. Normalize both sides so
+   a search for "ازاي" also finds "إزاي" and "مدرسه" finds "مدرسة". */
+const AR_SKIP = /[\u064B-\u0652\u0670\u0640\u06D6-\u06ED]/;
+function normChar(c) {
+  if ('\u0623\u0625\u0622\u0671'.indexOf(c) >= 0) return '\u0627';
+  if (c === '\u0649') return '\u064A';
+  if (c === '\u0629') return '\u0647';
+  if (c === '\u0624') return '\u0648';
+  if (c === '\u0626') return '\u064A';
+  return c.toLowerCase();
+}
+function normWithMap(s) {
+  let out = ''; const map = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (AR_SKIP.test(c)) continue;
+    const n = normChar(c);
+    out += n;
+    for (let k = 0; k < n.length; k++) map.push(i);
+  }
+  return { out, map };
+}
+function normAr(s) { return normWithMap(String(s || '')).out; }
+function findRanges(text, q) {
+  const nq = normAr(q);
+  const s = String(text || '');
+  if (!nq) return [];
+  const nm = normWithMap(s);
+  const ranges = [];
+  let from = 0;
+  for (;;) {
+    const i = nm.out.indexOf(nq, from);
+    if (i < 0) break;
+    ranges.push([nm.map[i], nm.map[i + nq.length - 1] + 1]);
+    from = i + nq.length;
+    if (ranges.length > 40) break;
+  }
+  return ranges;
+}
+function matches(text, q) { return !q || findRanges(text, q).length > 0; }
+
 function snippetFor(v, q) {
   if (!q || !v.segments || !v.segments.length) return '';
-  const lq = q.toLowerCase();
   for (const s of v.segments) {
-    const i = (s.text || '').toLowerCase().indexOf(lq);
-    if (i >= 0) {
+    const rs = findRanges(s.text, q);
+    if (rs.length) {
       const t = s.text;
-      const from = clamp(i - 45, 0, Math.max(0, t.length - 120));
+      const from = clamp(rs[0][0] - 45, 0, Math.max(0, t.length - 120));
       const piece = (from > 0 ? '…' : '') + t.slice(from, from + 130) + (from + 130 < t.length ? '…' : '');
       return '<b class="st">' + fmtClock(s.start) + '</b> ' + markText(piece, q);
     }
@@ -106,19 +148,26 @@ function snippetFor(v, q) {
   return '';
 }
 function markText(text, q) {
-  if (!q) return esc(text);
-  const rx = new RegExp('(' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
-  return esc(text).replace(rx, '<mark>$1</mark>');
+  const s = String(text || '');
+  if (!q) return esc(s);
+  const ranges = findRanges(s, q);
+  if (!ranges.length) return esc(s);
+  let html = '', at = 0;
+  for (const r of ranges) {
+    if (r[0] < at) continue;
+    html += esc(s.slice(at, r[0])) + '<mark>' + esc(s.slice(r[0], r[1])) + '</mark>';
+    at = r[1];
+  }
+  return html + esc(s.slice(at));
 }
 
 function renderLibrary() {
   const q = ($('#libSearch').value || '').trim();
   const grid = $('#libGrid');
-  const lq = q.toLowerCase();
   const list = videos.filter(v => {
-    if (!lq) return true;
-    if ((v.title || '').toLowerCase().includes(lq)) return true;
-    return (v.segments || []).some(s => (s.text || '').toLowerCase().includes(lq));
+    if (!q) return true;
+    if (matches(v.title || '', q)) return true;
+    return (v.segments || []).some(s => matches(s.text || '', q));
   });
   $('#libCount').textContent = videos.length;
   $('#libEmpty').classList.toggle('hidden', videos.length > 0);
@@ -580,16 +629,16 @@ function renderTranscript(q, activeIdx) {
     $('#player').currentTime = t;
     $('#player').play().catch(() => {});
   }));
-  const hits = lq ? segs.filter(s => (s.text || '').toLowerCase().includes(lq)).length : 0;
-  $('#hitCount').textContent = lq ? hits + ' نتيجة' : '';
+  const hits = q ? segs.filter(s => matches(s.text || '', q)).length : 0;
+  $('#hitCount').textContent = q ? hits + ' نتيجة' : '';
 }
 
 function jumpHit(dir) {
-  const q = ($('#trSearch').value || '').trim().toLowerCase();
+  const q = ($('#trSearch').value || '').trim();
   if (!q) return;
   const segs = current.segments || [];
   const t = $('#player').currentTime || 0;
-  const idxs = segs.map((s, i) => ({ s, i })).filter(o => (o.s.text || '').toLowerCase().includes(q)).map(o => o.i);
+  const idxs = segs.map((s, i) => ({ s, i })).filter(o => matches(o.s.text || '', q)).map(o => o.i);
   if (!idxs.length) { toast('مفيش نتيجة للكلمة دي'); return; }
   let target = idxs[0];
   if (dir > 0) { const nx = idxs.find(i => segs[i].start > t + 0.4); target = nx !== undefined ? nx : idxs[0]; }
@@ -650,9 +699,9 @@ function init() {
 
   $('#trSearch').addEventListener('input', e => {
     renderTranscript(e.target.value.trim(), -1);
-    const q = e.target.value.trim().toLowerCase();
+    const q = e.target.value.trim();
     if (q && current && current.segments) {
-      const first = current.segments.findIndex(s => (s.text || '').toLowerCase().includes(q));
+      const first = current.segments.findIndex(s => matches(s.text || '', q));
       if (first >= 0) { $('#player').currentTime = current.segments[first].start; }
     }
   });

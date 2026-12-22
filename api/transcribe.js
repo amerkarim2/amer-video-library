@@ -28,8 +28,26 @@ async function readBody(req, limit) {
 function sameOrigin(req) {
   const host = req.headers.host;
   const src = req.headers.origin || req.headers.referer;
-  if (!src) return true;
+  // Browsers always send Origin on a same-origin POST, so a missing one is a
+  // script rather than the page. Refusing it keeps strangers from spending the
+  // account's transcription quota through the public site.
+  if (!src) return false;
   try { return new URL(src).host === host; } catch (e) { return false; }
+}
+
+// Coarse per-IP limit: the site is public, the provider quota is not.
+// Serverless instances each keep their own window, so this is a speed bump,
+// not a hard guarantee.
+const WINDOW_MS = 60 * 60 * 1000;
+const MAX_PER_WINDOW = 40;
+const hits = new Map();
+function overLimit(ip) {
+  const now = Date.now();
+  const list = (hits.get(ip) || []).filter(t => now - t < WINDOW_MS);
+  list.push(now);
+  hits.set(ip, list);
+  if (hits.size > 500) hits.clear();
+  return list.length > MAX_PER_WINDOW;
 }
 
 // The provider fetches a pasted URL itself and does not follow redirects.
@@ -79,6 +97,9 @@ function shape(data) {
 export default async function handler(req, res) {
   if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' });
   if (!sameOrigin(req)) return json(res, 403, { error: 'forbidden_origin' });
+
+  const ip = String((req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket && req.socket.remoteAddress || 'unknown');
+  if (overLimit(ip)) return json(res, 429, { error: 'rate_limited', detail: 'too many requests from this network, try later' });
 
   const key = process.env.GROQ_API_KEY;
   if (!key) return json(res, 500, { error: 'missing_api_key', detail: 'GROQ_API_KEY is not set on the server' });

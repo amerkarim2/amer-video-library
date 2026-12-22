@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0d">
+<title>Amer Karim — مكتبة الفيديو</title>
+<meta name="description" content="مكتبة فيديو شخصية: ابحث جوه الكلام اللي اتقال، وروح للحظة بالظبط.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@300;500;700;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b0b0d'/%3E%3Ctext x='32' y='43' font-size='28' font-family='sans-serif' font-weight='700' fill='%23c9a45c' text-anchor='middle'%3EAK%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+<div class="grain" aria-hidden="true"></div>
+
+<header class="topbar">
+  <a class="brand" href="/" id="brandHome">
+    <span class="mono">AK</span>
+    <span class="brand-txt"><b>Amer Karim</b><i>مكتبة الفيديو</i></span>
+  </a>
+  <nav class="top-actions">
+    <button class="btn ghost" id="pickUrlBtn" type="button">من لينك</button>
+    <button class="btn solid" id="pickFileBtn" type="button">ارفع فيديو</button>
+  </nav>
+</header>
+
+<main id="app">
+
+  <section id="libraryView" class="view">
+    <div class="hero">
+      <span class="eyebrow">Video Library</span>
+      <h1>دوّر جوه كلام الفيديوهات</h1>
+      <p>ارفع فيديو أو حط لينك مباشر، والنص بيتكتب لوحده. اكتب أي كلمة وروح للحظة اللي اتقالت فيها بالظبط. كل حاجة بتتحفظ على جهازك.</p>
+      <div class="hero-actions">
+        <button class="btn solid lg" id="pickFileBtn2" type="button">ارفع فيديو</button>
+        <button class="btn ghost lg" id="pickUrlBtn2" type="button">من لينك</button>
+      </div>
+    </div>
+
+    <div class="library-head">
+      <h2>مكتبتك <span id="libCount" class="count">0</span></h2>
+      <input id="libSearch" class="search" type="search" placeholder="ابحث في كل الفيديوهات…" autocomplete="off" spellcheck="false">
+    </div>
+
+    <div id="libGrid" class="grid"></div>
+    <div id="libEmpty" class="empty">
+      <div class="empty-ring"><span>AK</span></div>
+      <p>لسه مفيش فيديوهات هنا.</p>
+      <span>ابدأ بواحد وكل الكلام اللي فيه هيبقى قابل للبحث.</span>
+    </div>
+  </section>
+
+  <section id="playerView" class="view hidden">
+    <button class="back" id="backBtn" type="button">→ رجوع للمكتبة</button>
+    <div class="player-wrap">
+      <div class="stage">
+        <video id="player" controls playsinline preload="metadata"></video>
+        <div id="stageFallback" class="stage-fallback hidden"><span>الفيديو مش متاح على الجهاز ده — النص موجود تحت.</span></div>
+      </div>
+      <div class="side">
+        <div class="player-head">
+          <h2 id="playerTitle" contenteditable="true" spellcheck="false"></h2>
+          <div id="playerMeta" class="meta"></div>
+        </div>
+        <div class="transcript-tools">
+          <input id="trSearch" class="search" type="search" placeholder="ابحث جوه الفيديو…" autocomplete="off" spellcheck="false">
+          <div class="tr-actions">
+            <button class="chip" id="prevHit" type="button" title="السابق">↑</button>
+            <button class="chip" id="nextHit" type="button" title="التالي">↓</button>
+            <span id="hitCount" class="hits"></span>
+            <span class="grow"></span>
+            <button class="chip" id="exportSrt" type="button">SRT</button>
+            <button class="chip" id="exportTxt" type="button">نص</button>
+            <button class="chip danger" id="deleteBtn" type="button">امسح</button>
+          </div>
+        </div>
+        <div id="transcript" class="transcript" tabindex="0"></div>
+        <div id="trEmpty" class="tr-empty hidden">لسه مفيش نص للفيديو ده.</div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<div id="progress" class="progress hidden">
+  <div class="progress-card">
+    <div class="progress-title" id="progTitle">بشتغل…</div>
+    <div class="progress-bar"><i id="progBar"></i></div>
+    <div class="progress-sub" id="progSub"></div>
+    <button class="chip danger" id="progCancel" type="button">إلغاء</button>
+  </div>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <h3 id="modalTitle">فيديو من لينك</h3>
+    <p id="modalSub">حط لينك مباشر لملف فيديو أو صوت (mp4 / webm / mp3 / m4a / wav).</p>
+    <input id="urlInput" class="search" type="url" placeholder="https://…" dir="ltr" spellcheck="false">
+    <input id="urlTitle" class="search" type="text" placeholder="اسم الفيديو (اختياري)">
+    <div class="modal-actions">
+      <button class="btn ghost" id="modalCancel" type="button">إلغاء</button>
+      <button class="btn solid" id="modalGo" type="button">ابدأ</button>
+    </div>
+  </div>
+</div>
+
+<input id="fileInput" type="file" accept="video/*,audio/*" multiple hidden>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+
+<footer class="foot"><span>Amer Karim</span> · مكتبة الفيديو</footer>
+<script src="/app.js"></script>
+</body>
+</html>

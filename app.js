@@ -1,0 +1,526 @@
+'use strict';
+
+/* ---------- tiny helpers ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function fmtClock(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : String(m)) + ':' + String(s).padStart(2, '0');
+}
+function fmtDur(sec) {
+  if (!sec) return '—';
+  const m = Math.round(sec / 60);
+  return m >= 60 ? Math.floor(m / 60) + ' س ' + (m % 60) + ' د' : m + ' د';
+}
+function fmtDate(ts) {
+  try { return new Date(ts).toLocaleDateString('ar-EG', { day: 'numeric', month: 'short', year: 'numeric' }); }
+  catch (e) { return ''; }
+}
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function toast(msg, isErr) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (isErr ? ' err' : '');
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; }, 3600);
+  setTimeout(() => el.remove(), 4000);
+}
+
+/* ---------- storage ---------- */
+const DB_NAME = 'ak-video-library', DB_VER = 1;
+let _db = null;
+function db() {
+  if (_db) return Promise.resolve(_db);
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(DB_NAME, DB_VER);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      if (!d.objectStoreNames.contains('videos')) d.createObjectStore('videos', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('blobs')) d.createObjectStore('blobs');
+    };
+    r.onsuccess = () => { _db = r.result; res(_db); };
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbPut(store, value, key) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const tx = d.transaction(store, 'readwrite');
+    const req = key === undefined ? tx.objectStore(store).put(value) : tx.objectStore(store).put(value, key);
+    req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error);
+  });
+}
+async function idbGet(store, key) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const req = d.transaction(store, 'readonly').objectStore(store).get(key);
+    req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error);
+  });
+}
+async function idbAll(store) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const req = d.transaction(store, 'readonly').objectStore(store).getAll();
+    req.onsuccess = () => res(req.result || []); req.onerror = () => rej(req.error);
+  });
+}
+async function idbDel(store, key) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const req = d.transaction(store, 'readwrite').objectStore(store).delete(key);
+    req.onsuccess = () => res(); req.onerror = () => rej(req.error);
+  });
+}
+
+/* ---------- state ---------- */
+let videos = [];
+let current = null;
+let currentURL = null;
+let cancelFlag = false;
+let lastScroll = 0;
+
+/* ---------- library ---------- */
+async function loadLibrary() {
+  try { videos = (await idbAll('videos')).sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0)); }
+  catch (e) { videos = []; }
+  renderLibrary();
+}
+
+function snippetFor(v, q) {
+  if (!q || !v.segments || !v.segments.length) return '';
+  const lq = q.toLowerCase();
+  for (const s of v.segments) {
+    const i = (s.text || '').toLowerCase().indexOf(lq);
+    if (i >= 0) {
+      const t = s.text;
+      const from = clamp(i - 45, 0, Math.max(0, t.length - 120));
+      const piece = (from > 0 ? '…' : '') + t.slice(from, from + 130) + (from + 130 < t.length ? '…' : '');
+      return markText(piece, q);
+    }
+  }
+  return '';
+}
+function markText(text, q) {
+  if (!q) return esc(text);
+  const rx = new RegExp('(' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
+  return esc(text).replace(rx, '<mark>$1</mark>');
+}
+
+function renderLibrary() {
+  const q = ($('#libSearch').value || '').trim();
+  const grid = $('#libGrid');
+  const lq = q.toLowerCase();
+  const list = videos.filter(v => {
+    if (!lq) return true;
+    if ((v.title || '').toLowerCase().includes(lq)) return true;
+    return (v.segments || []).some(s => (s.text || '').toLowerCase().includes(lq));
+  });
+  $('#libCount').textContent = videos.length;
+  $('#libEmpty').classList.toggle('hidden', videos.length > 0);
+  grid.innerHTML = list.map(v => {
+    const snip = snippetFor(v, q);
+    const badge = v.status === 'ready' ? '<span class="badge ready">النص جاهز</span>'
+      : v.status === 'working' ? '<span class="badge work">بيتكتب…</span>'
+        : v.status === 'error' ? '<span class="badge">النص مش جاهز</span>' : '';
+    const thumb = v.thumb
+      ? `<img src="${v.thumb}" alt="" loading="lazy">`
+      : `<div class="ph">AK</div>`;
+    return `<article class="card" data-id="${v.id}">
+      <div class="thumb">${thumb}${badge}${v.duration ? `<span class="dur">${fmtClock(v.duration)}</span>` : ''}</div>
+      <div class="card-body">
+        <h3 class="card-title">${esc(v.title || 'بدون اسم')}</h3>
+        <div class="card-meta"><span>${fmtDate(v.addedAt)}</span><span>·</span><span>${fmtDur(v.duration)}</span>${v.segments && v.segments.length ? `<span>·</span><span>${v.segments.length} مقطع</span>` : ''}</div>
+        ${snip ? `<div class="snip">${snip}</div>` : ''}
+      </div>
+    </article>`;
+  }).join('');
+
+  $$('.card', grid).forEach(el => el.addEventListener('click', () => openVideo(el.dataset.id)));
+  if (q && !list.length) {
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><p>مفيش نتايج لـ «${esc(q)}»</p><span>جرّب كلمة تانية.</span></div>`;
+  }
+}
+
+/* ---------- progress ---------- */
+function showProgress(title, sub) {
+  $('#progTitle').textContent = title;
+  $('#progSub').textContent = sub || '';
+  $('#progBar').style.width = '0%';
+  $('#progress').classList.remove('hidden');
+}
+function setProgress(pct, sub) {
+  $('#progBar').style.width = clamp(pct, 0, 100) + '%';
+  if (sub !== undefined) $('#progSub').textContent = sub;
+}
+function hideProgress() { $('#progress').classList.add('hidden'); }
+
+/* ---------- thumbnails ---------- */
+function makeThumb(file) {
+  return new Promise(resolve => {
+    const v = document.createElement('video');
+    const url = URL.createObjectURL(file);
+    let settled = false;
+    const done = r => { if (settled) return; settled = true; URL.revokeObjectURL(url); resolve(r); };
+    v.preload = 'metadata'; v.muted = true; v.playsInline = true; v.src = url;
+    v.onloadeddata = () => { try { v.currentTime = Math.min(1.5, (v.duration || 3) / 3); } catch (e) { done({ thumb: null, duration: v.duration || 0 }); } };
+    v.onseeked = () => {
+      try {
+        const c = document.createElement('canvas');
+        const w = 640;
+        const ratio = v.videoWidth ? v.videoHeight / v.videoWidth : 9 / 16;
+        c.width = w; c.height = Math.round(w * ratio) || 360;
+        c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+        done({ thumb: c.toDataURL('image/jpeg', 0.72), duration: v.duration || 0 });
+      } catch (e) { done({ thumb: null, duration: v.duration || 0 }); }
+    };
+    v.onerror = () => done({ thumb: null, duration: 0 });
+    setTimeout(() => done({ thumb: null, duration: v.duration || 0 }), 8000);
+  });
+}
+
+/* ---------- audio -> wav chunks ---------- */
+async function decodeAudio(file, onProgress) {
+  const ab = await file.arrayBuffer();
+  onProgress && onProgress(6);
+  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const octx = new OfflineCtx(1, 1, 16000);
+  const buf = await octx.decodeAudioData(ab);
+  onProgress && onProgress(14);
+  return buf;
+}
+function writeAscii(view, off, str) { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); }
+function wavChunk(buffer, startSample, endSample) {
+  const chs = buffer.numberOfChannels;
+  const n = Math.max(0, endSample - startSample);
+  const out = new ArrayBuffer(44 + n * 2);
+  const view = new DataView(out);
+  writeAscii(view, 0, 'RIFF'); view.setUint32(4, 36 + n * 2, true); writeAscii(view, 8, 'WAVE');
+  writeAscii(view, 12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, 16000, true); view.setUint32(28, 32000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeAscii(view, 36, 'data'); view.setUint32(40, n * 2, true);
+  const data = [];
+  for (let c = 0; c < chs; c++) data.push(buffer.getChannelData(c));
+  let o = 44;
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let c = 0; c < chs; c++) s += data[c][startSample + i];
+    s /= chs;
+    s = s < -1 ? -1 : s > 1 ? 1 : s;
+    view.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    o += 2;
+  }
+  return new Blob([out], { type: 'audio/wav' });
+}
+
+/* ---------- transcription API ---------- */
+async function postChunk(blob) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (cancelFlag) throw new Error('cancelled');
+    let r, data;
+    try {
+      r = await fetch('/api/transcribe', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: blob });
+      data = await r.json().catch(() => ({}));
+    } catch (e) { lastErr = e; await sleep(1500 * (attempt + 1)); continue; }
+    if (r.ok) return data;
+    if (r.status === 429 || r.status >= 500) { lastErr = new Error(data.detail || data.error || ('HTTP ' + r.status)); await sleep(4000 * (attempt + 1)); continue; }
+    throw new Error(data.detail || data.error || ('HTTP ' + r.status));
+  }
+  throw lastErr || new Error('تعذّر الاتصال بخدمة التفريغ');
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function transcribeFileRecord(rec, file) {
+  showProgress('بستخرج الصوت…', 'خطوة ١ من ٢');
+  const buf = await decodeAudio(file, p => setProgress(p));
+  if (cancelFlag) throw new Error('cancelled');
+  const rate = buf.sampleRate;
+  const total = buf.length;
+  const CHUNK = 110 * rate;              // ~110s per request
+  const chunks = Math.ceil(total / CHUNK);
+  const segments = [];
+  let language = '';
+  for (let i = 0; i < chunks; i++) {
+    if (cancelFlag) throw new Error('cancelled');
+    const start = i * CHUNK, end = Math.min(total, start + CHUNK);
+    const blob = wavChunk(buf, start, end);
+    setProgress(14 + (i / chunks) * 84, `بتفرّغ الجزء ${i + 1} من ${chunks}`);
+    const data = await postChunk(blob);
+    if (data.language && !language) language = data.language;
+    const offset = start / rate;
+    (data.segments || []).forEach(s => {
+      const text = (s.text || '').trim();
+      if (!text) return;
+      segments.push({ start: +(s.start + offset).toFixed(2), end: +(s.end + offset).toFixed(2), text });
+    });
+    rec.segments = segments;
+    rec.language = language;
+    await idbPut('videos', rec);
+    if (i < chunks - 1) await sleep(700);
+  }
+  setProgress(100, 'خلص');
+  return segments;
+}
+
+async function transcribeUrlRecord(rec) {
+  showProgress('بجيب الفيديو وبفرّغه…', 'الخدمة بتنزّل الملف وتكتب الكلام');
+  setProgress(35);
+  const r = await fetch('/api/transcribe', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: rec.url })
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || data.error || ('HTTP ' + r.status));
+  setProgress(100, 'خلص');
+  rec.language = data.language || '';
+  if (!rec.duration && data.duration) rec.duration = data.duration;
+  return (data.segments || []).map(s => ({ start: +s.start.toFixed(2), end: +s.end.toFixed(2), text: (s.text || '').trim() })).filter(s => s.text);
+}
+
+/* ---------- add videos ---------- */
+async function addFile(file) {
+  const id = 'v' + Date.now() + Math.random().toString(36).slice(2, 7);
+  const meta = await makeThumb(file);
+  const rec = {
+    id, title: file.name.replace(/\.[^.]+$/, '') || 'فيديو',
+    source: 'file', mime: file.type, size: file.size,
+    duration: Math.round(meta.duration || 0), thumb: meta.thumb,
+    addedAt: Date.now(), segments: [], status: 'working'
+  };
+  await idbPut('videos', rec);
+  try {
+    if (file.size <= 300 * 1024 * 1024) await idbPut('blobs', file, id);
+    else rec.noLocalCopy = true;
+  } catch (e) { rec.noLocalCopy = true; }
+  videos.unshift(rec); renderLibrary();
+
+  cancelFlag = false;
+  try {
+    const segs = await transcribeFileRecord(rec, file);
+    rec.segments = segs; rec.status = segs.length ? 'ready' : 'error';
+  } catch (e) {
+    rec.status = 'error';
+    if (String(e.message) === 'cancelled') toast('اتلغى التفريغ');
+    else toast('التفريغ وقف: ' + e.message, true);
+  }
+  hideProgress();
+  await idbPut('videos', rec);
+  await loadLibrary();
+  if (rec.status === 'ready') toast('النص جاهز: ' + rec.segments.length + ' مقطع');
+}
+
+async function addFromUrl(url, title) {
+  const id = 'v' + Date.now() + Math.random().toString(36).slice(2, 7);
+  const rec = {
+    id, title: title || decodeURIComponent(url.split('/').pop().split('?')[0] || 'فيديو من لينك'),
+    source: 'url', url, addedAt: Date.now(), segments: [], status: 'working', thumb: null, duration: 0
+  };
+  await idbPut('videos', rec);
+  videos.unshift(rec); renderLibrary();
+  cancelFlag = false;
+  try {
+    const segs = await transcribeUrlRecord(rec);
+    rec.segments = segs; rec.status = segs.length ? 'ready' : 'error';
+  } catch (e) {
+    rec.status = 'error';
+    toast('التفريغ وقف: ' + e.message, true);
+  }
+  hideProgress();
+  await idbPut('videos', rec);
+  await loadLibrary();
+  if (rec.status === 'ready') toast('النص جاهز: ' + rec.segments.length + ' مقطع');
+}
+
+/* ---------- player ---------- */
+async function openVideo(id) {
+  const v = videos.find(x => x.id === id);
+  if (!v) return;
+  current = v;
+  $('#libraryView').classList.add('hidden');
+  $('#playerView').classList.remove('hidden');
+  window.scrollTo({ top: 0, behavior: 'instant' in window ? 'auto' : 'auto' });
+
+  $('#playerTitle').textContent = v.title || 'بدون اسم';
+  $('#playerMeta').innerHTML = `<span>${fmtDate(v.addedAt)}</span><span>·</span><span>${fmtClock(v.duration)}</span>` +
+    (v.segments && v.segments.length ? `<span>·</span><span>${v.segments.length} مقطع</span>` : '') +
+    (v.language ? `<span>·</span><span>${esc(v.language)}</span>` : '');
+
+  const player = $('#player');
+  if (currentURL) { URL.revokeObjectURL(currentURL); currentURL = null; }
+  player.removeAttribute('src'); player.load();
+  $('#stageFallback').classList.add('hidden');
+
+  if (v.source === 'url') {
+    player.src = v.url;
+  } else {
+    const blob = await idbGet('blobs', v.id).catch(() => null);
+    if (blob) { currentURL = URL.createObjectURL(blob); player.src = currentURL; }
+    else { $('#stageFallback').classList.remove('hidden'); }
+  }
+
+  $('#trSearch').value = '';
+  renderTranscript('', -1);
+  $('#transcript').scrollTop = 0;
+}
+
+function renderTranscript(q, activeIdx) {
+  const box = $('#transcript');
+  const segs = (current && current.segments) || [];
+  $('#trEmpty').classList.toggle('hidden', segs.length > 0);
+  if (!segs.length) { box.innerHTML = ''; $('#hitCount').textContent = ''; return; }
+  const lq = (q || '').toLowerCase();
+  box.innerHTML = segs.map((s, i) => {
+    const txt = lq ? markText(s.text, q) : esc(s.text);
+    return `<div class="line${i === activeIdx ? ' active' : ''}" data-i="${i}" data-t="${s.start}">
+      <span class="t">${fmtClock(s.start)}</span><span class="x">${txt}</span></div>`;
+  }).join('');
+  $$('.line', box).forEach(el => el.addEventListener('click', () => {
+    const t = parseFloat(el.dataset.t) || 0;
+    $('#player').currentTime = t;
+    $('#player').play().catch(() => {});
+  }));
+  const hits = lq ? segs.filter(s => (s.text || '').toLowerCase().includes(lq)).length : 0;
+  $('#hitCount').textContent = lq ? hits + ' نتيجة' : '';
+}
+
+function jumpHit(dir) {
+  const q = ($('#trSearch').value || '').trim().toLowerCase();
+  if (!q) return;
+  const segs = current.segments || [];
+  const t = $('#player').currentTime || 0;
+  const idxs = segs.map((s, i) => ({ s, i })).filter(o => (o.s.text || '').toLowerCase().includes(q)).map(o => o.i);
+  if (!idxs.length) { toast('مفيش نتيجة للكلمة دي'); return; }
+  let target = idxs[0];
+  if (dir > 0) { const nx = idxs.find(i => segs[i].start > t + 0.4); target = nx !== undefined ? nx : idxs[0]; }
+  else { const pv = [...idxs].reverse().find(i => segs[i].start < t - 0.4); target = pv !== undefined ? pv : idxs[idxs.length - 1]; }
+  $('#player').currentTime = segs[target].start;
+  $('#player').play().catch(() => {});
+  const el = $(`.line[data-i="${target}"]`);
+  if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+}
+
+/* ---------- exports ---------- */
+function download(name, text, mime) {
+  const blob = new Blob([text], { type: mime || 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+function srtTime(t) {
+  const ms = Math.round((t % 1) * 1000), s = Math.floor(t);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+function toSrt(segs) {
+  return segs.map((s, i) => `${i + 1}\n${srtTime(s.start)} --> ${srtTime(s.end)}\n${s.text}\n`).join('\n');
+}
+
+/* ---------- wire up ---------- */
+function init() {
+  const pickFile = () => $('#fileInput').click();
+  $('#pickFileBtn').addEventListener('click', pickFile);
+  $('#pickFileBtn2').addEventListener('click', pickFile);
+
+  const openUrl = () => { $('#modal').classList.remove('hidden'); setTimeout(() => $('#urlInput').focus(), 60); };
+  $('#pickUrlBtn').addEventListener('click', openUrl);
+  $('#pickUrlBtn2').addEventListener('click', openUrl);
+  $('#modalCancel').addEventListener('click', () => $('#modal').classList.add('hidden'));
+  $('#modalGo').addEventListener('click', async () => {
+    const url = $('#urlInput').value.trim();
+    if (!/^https?:\/\/\S+/i.test(url)) { toast('اللينك مش صح', true); return; }
+    const title = $('#urlTitle').value.trim();
+    $('#modal').classList.add('hidden');
+    $('#urlInput').value = ''; $('#urlTitle').value = '';
+    await addFromUrl(url, title);
+  });
+
+  $('#fileInput').addEventListener('change', async e => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    for (const f of files) await addFile(f);
+  });
+
+  $('#progCancel').addEventListener('click', () => { cancelFlag = true; toast('بوقف…'); });
+
+  $('#libSearch').addEventListener('input', renderLibrary);
+  $('#brandHome').addEventListener('click', e => { e.preventDefault(); goLibrary(); });
+  $('#backBtn').addEventListener('click', goLibrary);
+
+  $('#trSearch').addEventListener('input', e => {
+    renderTranscript(e.target.value.trim(), -1);
+    const q = e.target.value.trim().toLowerCase();
+    if (q && current && current.segments) {
+      const first = current.segments.findIndex(s => (s.text || '').toLowerCase().includes(q));
+      if (first >= 0) { $('#player').currentTime = current.segments[first].start; }
+    }
+  });
+  $('#trSearch').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); jumpHit(1); } });
+  $('#nextHit').addEventListener('click', () => jumpHit(1));
+  $('#prevHit').addEventListener('click', () => jumpHit(-1));
+
+  $('#player').addEventListener('timeupdate', () => {
+    if (!current || !current.segments) return;
+    const t = $('#player').currentTime;
+    let idx = -1;
+    for (let i = 0; i < current.segments.length; i++) {
+      const s = current.segments[i];
+      if (t >= s.start && t < s.end) { idx = i; break; }
+    }
+    const box = $('#transcript');
+    const prev = box.querySelector('.line.active');
+    if (prev) prev.classList.remove('active');
+    if (idx >= 0) {
+      const el = box.querySelector(`.line[data-i="${idx}"]`);
+      if (el) {
+        el.classList.add('active');
+        if (Date.now() - lastScroll > 3500) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    }
+  });
+  $('#transcript').addEventListener('scroll', () => { lastScroll = Date.now(); }, { passive: true });
+
+  $('#exportSrt').addEventListener('click', () => {
+    if (!current || !current.segments || !current.segments.length) return toast('مفيش نص', true);
+    download((current.title || 'transcript') + '.srt', toSrt(current.segments), 'application/x-subrip;charset=utf-8');
+  });
+  $('#exportTxt').addEventListener('click', () => {
+    if (!current || !current.segments || !current.segments.length) return toast('مفيش نص', true);
+    download((current.title || 'transcript') + '.txt', current.segments.map(s => `[${fmtClock(s.start)}] ${s.text}`).join('\n'));
+  });
+  $('#deleteBtn').addEventListener('click', async () => {
+    if (!current) return;
+    if (!confirm('تمسح «' + (current.title || 'الفيديو') + '» من المكتبة؟')) return;
+    await idbDel('videos', current.id); await idbDel('blobs', current.id).catch(() => {});
+    current = null; goLibrary(); await loadLibrary(); toast('اتمسح');
+  });
+  $('#playerTitle').addEventListener('blur', async () => {
+    if (!current) return;
+    const t = $('#playerTitle').textContent.trim() || 'بدون اسم';
+    current.title = t; await idbPut('videos', current); await loadLibrary();
+  });
+  $('#playerTitle').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); } });
+
+  document.addEventListener('keydown', e => {
+    if (e.target.matches('input,textarea,[contenteditable]')) return;
+    if (e.key === '/') { e.preventDefault(); ($('#playerView').classList.contains('hidden') ? $('#libSearch') : $('#trSearch')).focus(); }
+  });
+
+  loadLibrary();
+}
+
+function goLibrary() {
+  $('#playerView').classList.add('hidden');
+  $('#libraryView').classList.remove('hidden');
+  const p = $('#player');
+  p.pause(); p.removeAttribute('src'); p.load();
+  if (currentURL) { URL.revokeObjectURL(currentURL); currentURL = null; }
+  current = null;
+}
+
+document.addEventListener('DOMContentLoaded', init);

@@ -629,6 +629,41 @@ async function syncMissing(limit) {
 }
 
 /* ---------- player ---------- */
+/* ---------- deep links ---------- */
+/* A link can point at one video and one moment inside it, so a spot in the
+   spoken words is something he can send to himself or bookmark. */
+function deepLink(rec, t) {
+  const base = location.origin + location.pathname;
+  const sec = Math.max(0, Math.floor(t || 0));
+  return base + '#v=' + encodeURIComponent(rec.id) + (sec ? '&t=' + sec : '');
+}
+let hashTimer = 0;
+function syncHash(rec, t) {
+  if (!rec) return;
+  clearTimeout(hashTimer);
+  hashTimer = setTimeout(() => {
+    try { history.replaceState(null, '', deepLink(rec, t)); } catch (e) { /* ignore */ }
+  }, 1200);
+}
+function seekWhenReady(t) {
+  const p = $('#player');
+  const go = () => { try { p.currentTime = t; p.play().catch(() => {}); } catch (e) { /* ignore */ } };
+  if (p.readyState >= 1) go(); else p.addEventListener('loadedmetadata', go, { once: true });
+}
+async function openFromHash() {
+  const h = String(location.hash || '').replace(/^#/, '');
+  if (!h) return false;
+  const params = new URLSearchParams(h);
+  const id = params.get('v');
+  if (!id) return false;
+  const rec = videos.find(v => v.id === id);
+  if (!rec) return false;
+  await openVideo(id);
+  const t = parseFloat(params.get('t') || '0');
+  if (t > 0) seekWhenReady(t);
+  return true;
+}
+
 async function openVideo(id) {
   const v = videos.find(x => x.id === id);
   if (!v) return;
@@ -663,6 +698,7 @@ async function openVideo(id) {
   $('#trSearch').value = '';
   renderTranscript('', -1);
   $('#transcript').scrollTop = 0;
+  syncHash(v, 0);
 }
 
 function renderTranscript(q, activeIdx) {
@@ -764,6 +800,7 @@ function init() {
   $('#player').addEventListener('timeupdate', () => {
     if (!current || !current.segments) return;
     const t = $('#player').currentTime;
+    syncHash(current, t);
     let idx = -1;
     for (let i = 0; i < current.segments.length; i++) {
       const s = current.segments[i];
@@ -792,9 +829,19 @@ function init() {
   });
   $('#deleteBtn').addEventListener('click', async () => {
     if (!current) return;
-    if (!confirm('تمسح «' + (current.title || 'الفيديو') + '» من المكتبة؟')) return;
-    await idbDel('videos', current.id); await idbDel('blobs', current.id).catch(() => {});
-    current = null; goLibrary(); await loadLibrary(); toast('اتمسح');
+    const rec = current;
+    current = null; goLibrary();
+    await deleteRecord(rec);
+  });
+  $('#shareMoment').addEventListener('click', async () => {
+    if (!current) return;
+    const link = deepLink(current, $('#player').currentTime || 0);
+    try {
+      await navigator.clipboard.writeText(link);
+      toast('اتنسخ لينك اللحظة');
+    } catch (e) {
+      toast(link);
+    }
   });
   $('#playerTitle').addEventListener('blur', async () => {
     if (!current) return;
@@ -809,13 +856,15 @@ function init() {
   });
 
   loadLibrary();
-  loadFromDrive().then(r => {
+  loadFromDrive().then(async r => {
     if (r && r.ok && r.changed) toast('اتزامن ' + r.changed + ' من الدرايف');
+    await openFromHash();
     syncMissing(3).catch(() => {});
   });
 }
 
 function goLibrary() {
+  try { history.replaceState(null, '', location.pathname); } catch (e) { /* ignore */ }
   $('#playerView').classList.add('hidden');
   $('#libraryView').classList.remove('hidden');
   const p = $('#player');

@@ -358,6 +358,7 @@ function humanError(e) {
   if (/413|chunk_too_large/i.test(m)) return 'الملف كبير على الجزء الواحد';
   if (/missing_api_key/i.test(m)) return 'خدمة التفريغ مش متظبطة على السيرفر';
   if (/quota|storageQuota|insufficientStorage|402/i.test(m)) return 'مساحة الدرايف خلصت — محتاج درايف تاني';
+  if (/rate_limited|too many requests/i.test(m)) return 'استخدمت التفريغ كتير في وقت قصير — استنى شوية وجرّب تاني';
   if (/not_media/i.test(m)) return 'اللينك ده صفحة ويب مش ملف فيديو مباشر — جرّب لينك الملف نفسه أو ارفع الفيديو من جهازك';
   if (/retrieve media|download|4\d\d/i.test(m)) return 'اللينك مش ملف مباشر — نزّل الفيديو وارفعه من الجهاز';
   if (/fetch|network|Failed/i.test(m)) return 'مشكلة اتصال — جرّب تاني';
